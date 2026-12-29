@@ -1,0 +1,313 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private workspace settings and KPI configuration for a .dhims designer account.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "workspaceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "monthlyTarget": {
+          "type": "integer",
+          "description": "Target completed design tasks per active cycle (1-500)."
+        },
+        "cycleStartDay": {
+          "type": "integer",
+          "description": "Day of month when the reporting cycle resets (1-28)."
+        },
+        "categories": {
+          "type": "array",
+          "description": "Bounded list of up to 16 creative categories."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "workspaceName",
+        "monthlyTarget",
+        "cycleStartDay",
+        "categories",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TaskItem": {
+      "title": "TaskItem",
+      "description": "Daily creative task ledger entry owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "enum": ["todo", "in_progress", "done"]
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high"]
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "maxLength": 10
+        },
+        "dueTime": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^(\\d{2}:\\d{2})?$"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "category",
+        "status",
+        "priority",
+        "date",
+        "dueTime",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DesignFile": {
+      "title": "DesignFile",
+      "description": "Metadata record for a design asset streamed to the fast Express storage engine.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "storedName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "thumbName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "ext": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "sizeBytes": {
+          "type": "integer"
+        },
+        "uploadMs": {
+          "type": "integer"
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "maxLength": 10
+        },
+        "taskId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "subfolder": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Normalized slash-separated subfolder path within the date folder (empty for root)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "fileId",
+        "name",
+        "storedName",
+        "thumbName",
+        "category",
+        "mimeType",
+        "ext",
+        "sizeBytes",
+        "uploadMs",
+        "date",
+        "taskId",
+        "createdAt"
+      ]
+    },
+    "FolderItem": {
+      "title": "FolderItem",
+      "description": "Custom subfolder inside a date-based design archive folder.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "maxLength": 10
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "parentPath": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "date",
+        "name",
+        "path",
+        "parentPath",
+        "createdAt"
+      ]
+    },
+    "WeeklyNote": {
+      "title": "WeeklyNote",
+      "description": "Persisted narrative note for a dynamic 7-day reporting week.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "weekKey": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "startDate": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "maxLength": 10
+        },
+        "endDate": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "maxLength": 10
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "weekKey",
+        "startDate",
+        "endDate",
+        "note",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User workspace preferences and KPI settings (owner-only)."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/TaskItem" },
+      "description": "Daily creative tasks belonging to a specific user."
+    },
+    "/users/{userId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/DesignFile" },
+      "description": "Metadata for design files uploaded via fast streaming server."
+    },
+    "/users/{userId}/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/FolderItem" },
+      "description": "Custom subfolders nested inside date folders."
+    },
+    "/users/{userId}/weeklyNotes/{weekKey}": {
+      "schema": { "$ref": "#/entities/WeeklyNote" },
+      "description": "Weekly report descriptions tied to active reporting cycle weeks."
+    }
+  }
+}

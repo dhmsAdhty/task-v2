@@ -1,0 +1,6 @@
+{
+  "name": ".dhims",
+  "description": "Workspace produktivitas kreatif dan manajemen tugas desainer dengan unggah file streaming cepat, rekap KPI, galeri desain mingguan, dan ekspor PDF/WhatsApp.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

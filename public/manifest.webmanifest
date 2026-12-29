@@ -1,0 +1,40 @@
+{
+  "id": "/",
+  "name": ".dhims — Creative Task & Design Workspace",
+  "short_name": ".dhims",
+  "description": "Workspace produktivitas kreatif dan manajemen tugas desainer dengan unggah file cepat, rekap KPI, galeri desain mingguan, dan tautan klien.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#18564B",
+  "background_color": "#F6F7F9",
+  "lang": "id",
+  "categories": ["productivity", "design", "business"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
