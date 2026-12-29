@@ -17,6 +17,7 @@ import {
   Layers01Icon,
   Link01Icon,
   LinkSquare02Icon,
+  LockPasswordIcon,
   Maximize01Icon,
   Message01Icon,
   Note01Icon,
@@ -187,6 +188,11 @@ export function SharesTab({
   const [revokingToken, setRevokingToken] = useState<string | null>(null);
   const [pendingRevokeShare, setPendingRevokeShare] = useState<WeeklyShareRecord | null>(null);
   const [pendingPublishWeek, setPendingPublishWeek] = useState<WeekSlice | null>(null);
+  const [showShareSecurity, setShowShareSecurity] = useState(false);
+  const [sharePinInput, setSharePinInput] = useState('');
+  const [shareClearPin, setShareClearPin] = useState(false);
+  const [shareExpiryPreset, setShareExpiryPreset] = useState<'keep' | 'none' | '7' | '14' | '30' | 'custom'>('keep');
+  const [shareCustomExpiry, setShareCustomExpiry] = useState('');
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [pdfWeekKey, setPdfWeekKey] = useState<string | null>(null);
   const [pdfUrls, setPdfUrls] = useState<Record<string, string>>({});
@@ -626,11 +632,33 @@ export function SharesTab({
     void handlePublishShare(week);
   };
 
+  const resolveExpiryPayload = (): { hasField: boolean; value: string | null } => {
+    if (shareExpiryPreset === 'keep') return { hasField: false, value: null };
+    if (shareExpiryPreset === 'none') return { hasField: true, value: null };
+    if (shareExpiryPreset === 'custom') {
+      if (!shareCustomExpiry) return { hasField: false, value: null };
+      const d = new Date(`${shareCustomExpiry}T23:59:59`);
+      return Number.isFinite(d.getTime())
+        ? { hasField: true, value: d.toISOString() }
+        : { hasField: false, value: null };
+    }
+    const days = Number(shareExpiryPreset);
+    const d = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+    d.setHours(23, 59, 59, 0);
+    return { hasField: true, value: d.toISOString() };
+  };
+
   const handlePublishShare = async (week: WeekSlice) => {
     if (sharingKey) return;
+    const trimmedPin = sharePinInput.trim();
+    if (!shareClearPin && trimmedPin && (trimmedPin.length < 4 || trimmedPin.length > 24)) {
+      onToast('PIN proteksi harus terdiri dari 4 hingga 24 karakter.');
+      return;
+    }
     setSharingKey(week.weekKey);
     try {
       const data = weekDataMap.get(week.weekKey);
+      const expCfg = resolveExpiryPayload();
       const record = await createOrUpdateShare({
         week,
         workspaceName,
@@ -652,9 +680,15 @@ export function SharesTab({
           status: t.status,
           date: t.date,
         })),
+        ...(expCfg.hasField ? { expiresAt: expCfg.value } : {}),
+        ...(shareClearPin ? { clearPin: true } : trimmedPin ? { pin: trimmedPin } : {}),
       });
       setSharesByWeek((prev) => ({ ...prev, [week.weekKey]: record }));
       setPendingPublishWeek(null);
+      setSharePinInput('');
+      setShareClearPin(false);
+      setShareExpiryPreset('keep');
+      setShowShareSecurity(false);
       try {
         await navigator.clipboard.writeText(buildShareUrl(record.token));
         onToast(`Tautan berbagi ${week.label} siap & disalin!`);
@@ -1465,17 +1499,95 @@ export function SharesTab({
                   {sharesLoading ? (
                     <ShareLinkCardSkeleton />
                   ) : !activeShare ? (
-                    <button
-                      type="button"
-                      onClick={() => requestPublishShare(activeWeek)}
-                      disabled={sharingKey === activeWeek.weekKey}
-                      className="w-full h-9 rounded-xl btn-accent text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer"
-                    >
-                      <HugeiconsIcon icon={Link01Icon} size={14} strokeWidth={2} />
-                      <span>{sharingKey === activeWeek.weekKey ? 'Membuat tautan...' : 'Buat Tautan Berbagi'}</span>
-                    </button>
+                    <div className="space-y-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowShareSecurity((v) => !v)}
+                        className="w-full h-8 px-2.5 rounded-lg border border-dashed border-[#D8DDE6] dark:border-[#2E3746] text-[11px] font-medium text-[#5B6472] dark:text-[#9AA3B2] hover:bg-[#F3F5F8] dark:hover:bg-[#1C212A] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <HugeiconsIcon icon={LockPasswordIcon} size={13} strokeWidth={1.9} />
+                        <span>{showShareSecurity ? 'Tutup opsi PIN & masa berlaku' : 'Tambah PIN / masa berlaku (opsional)'}</span>
+                      </button>
+
+                      {showShareSecurity && (
+                        <div className="p-3 rounded-xl bg-[#F7F8FA] dark:bg-[#0F1318] border border-[#E8ECF2] dark:border-[#232A34] space-y-2.5 text-[11px]">
+                          <label className="block">
+                            <span className="font-medium text-[#5B6472] dark:text-[#9AA3B2]">PIN akses (4–24 karakter)</span>
+                            <input
+                              type="password"
+                              value={sharePinInput}
+                              onChange={(e) => setSharePinInput(e.target.value)}
+                              maxLength={24}
+                              autoComplete="new-password"
+                              placeholder="Kosongkan jika tanpa PIN"
+                              className="mt-1 w-full h-8 px-2.5 rounded-lg border border-[#E2E6EC] dark:border-[#28303D] bg-white dark:bg-[#14181E] text-xs"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="font-medium text-[#5B6472] dark:text-[#9AA3B2]">Masa berlaku</span>
+                            <select
+                              value={shareExpiryPreset}
+                              onChange={(e) => setShareExpiryPreset(e.target.value as typeof shareExpiryPreset)}
+                              className="mt-1 w-full h-8 px-2 rounded-lg border border-[#E2E6EC] dark:border-[#28303D] bg-white dark:bg-[#14181E] text-xs"
+                            >
+                              <option value="keep">Tanpa batas</option>
+                              <option value="7">7 hari ke depan</option>
+                              <option value="14">14 hari ke depan</option>
+                              <option value="30">30 hari ke depan</option>
+                              <option value="custom">Pilih tanggal...</option>
+                            </select>
+                          </label>
+                          {shareExpiryPreset === 'custom' && (
+                            <input
+                              type="date"
+                              value={shareCustomExpiry}
+                              onChange={(e) => setShareCustomExpiry(e.target.value)}
+                              className="w-full h-8 px-2.5 rounded-lg border border-[#E2E6EC] dark:border-[#28303D] bg-white dark:bg-[#14181E] text-xs"
+                            />
+                          )}
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => requestPublishShare(activeWeek)}
+                        disabled={sharingKey === activeWeek.weekKey}
+                        className="w-full h-9 rounded-xl btn-accent text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                      >
+                        <HugeiconsIcon icon={Link01Icon} size={14} strokeWidth={2} />
+                        <span>{sharingKey === activeWeek.weekKey ? 'Membuat tautan...' : 'Buat Tautan Berbagi'}</span>
+                      </button>
+                    </div>
                   ) : (
                     <>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                        {activeShare.hasPin && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-accent-soft text-accent font-medium">
+                            <HugeiconsIcon icon={LockPasswordIcon} size={11} strokeWidth={2} />
+                            Dilindungi PIN
+                          </span>
+                        )}
+                        {activeShare.expiresAt && (() => {
+                          const expMs = Date.parse(activeShare.expiresAt);
+                          const isExp = Number.isFinite(expMs) && Date.now() > expMs;
+                          const label = Number.isFinite(expMs)
+                            ? format(new Date(expMs), 'd MMM yyyy', { locale: idLocale })
+                            : '';
+                          return (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-medium ${
+                                isExp
+                                  ? 'bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300'
+                                  : 'bg-[#F3F5F8] text-[#5B6472] dark:bg-[#1E242E] dark:text-[#C5CDD8]'
+                              }`}
+                            >
+                              <HugeiconsIcon icon={Clock01Icon} size={11} strokeWidth={2} />
+                              {isExp ? `Kedaluwarsa (${label})` : `Aktif s/d ${label}`}
+                            </span>
+                          );
+                        })()}
+                      </div>
+
                       <div className="flex items-center gap-1.5 p-1.5 rounded-xl bg-[#F7F8FA] dark:bg-[#0F1318] border border-[#E8ECF2] dark:border-[#232A34]">
                         <input
                           type="text"
@@ -1516,6 +1628,18 @@ export function SharesTab({
                             <HugeiconsIcon icon={RefreshIcon} size={13} strokeWidth={1.9} />
                             Sinkronkan
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowShareSecurity((v) => !v)}
+                            title="Atur PIN & masa berlaku"
+                            className={`h-8 w-8 rounded-lg border inline-flex items-center justify-center cursor-pointer ${
+                              showShareSecurity
+                                ? 'border-accent-solid bg-accent-soft text-accent'
+                                : 'border-[#E5E8EE] dark:border-[#262E3A] hover:bg-[#F3F5F8] dark:hover:bg-[#1C212A]'
+                            }`}
+                          >
+                            <HugeiconsIcon icon={LockPasswordIcon} size={13} strokeWidth={1.9} />
+                          </button>
                         </div>
                         <button
                           type="button"
@@ -1528,6 +1652,68 @@ export function SharesTab({
                           Cabut
                         </button>
                       </div>
+
+                      {showShareSecurity && (
+                        <div className="p-3 rounded-xl bg-[#F7F8FA] dark:bg-[#0F1318] border border-[#E8ECF2] dark:border-[#232A34] space-y-2.5 text-[11px]">
+                          <label className="block">
+                            <span className="font-medium text-[#5B6472] dark:text-[#9AA3B2]">
+                              {activeShare.hasPin ? 'Ganti PIN baru (kosong = pertahankan)' : 'Set PIN akses (4–24 karakter)'}
+                            </span>
+                            <input
+                              type="password"
+                              value={sharePinInput}
+                              disabled={shareClearPin}
+                              onChange={(e) => setSharePinInput(e.target.value)}
+                              maxLength={24}
+                              autoComplete="new-password"
+                              placeholder="Minimal 4 karakter"
+                              className="mt-1 w-full h-8 px-2.5 rounded-lg border border-[#E2E6EC] dark:border-[#28303D] bg-white dark:bg-[#14181E] text-xs disabled:opacity-50"
+                            />
+                          </label>
+                          {activeShare.hasPin && (
+                            <label className="flex items-center gap-2 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={shareClearPin}
+                                onChange={(e) => setShareClearPin(e.target.checked)}
+                                className="w-3.5 h-3.5 accent-[#18564B]"
+                              />
+                              <span className="text-[#5B6472] dark:text-[#9AA3B2]">Hapus proteksi PIN</span>
+                            </label>
+                          )}
+                          <label className="block">
+                            <span className="font-medium text-[#5B6472] dark:text-[#9AA3B2]">Masa berlaku</span>
+                            <select
+                              value={shareExpiryPreset}
+                              onChange={(e) => setShareExpiryPreset(e.target.value as typeof shareExpiryPreset)}
+                              className="mt-1 w-full h-8 px-2 rounded-lg border border-[#E2E6EC] dark:border-[#28303D] bg-white dark:bg-[#14181E] text-xs"
+                            >
+                              <option value="keep">Pertahankan pengaturan sekarang</option>
+                              <option value="none">Tanpa batas</option>
+                              <option value="7">7 hari dari sekarang</option>
+                              <option value="14">14 hari dari sekarang</option>
+                              <option value="30">30 hari dari sekarang</option>
+                              <option value="custom">Pilih tanggal...</option>
+                            </select>
+                          </label>
+                          {shareExpiryPreset === 'custom' && (
+                            <input
+                              type="date"
+                              value={shareCustomExpiry}
+                              onChange={(e) => setShareCustomExpiry(e.target.value)}
+                              className="w-full h-8 px-2.5 rounded-lg border border-[#E2E6EC] dark:border-[#28303D] bg-white dark:bg-[#14181E] text-xs"
+                            />
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handlePublishShare(activeWeek)}
+                            disabled={sharingKey === activeWeek.weekKey}
+                            className="w-full h-8 rounded-lg btn-accent text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                          >
+                            {sharingKey === activeWeek.weekKey ? 'Menyimpan...' : 'Simpan Keamanan & Sinkronkan'}
+                          </button>
+                        </div>
+                      )}
 
                       {activeShare.feedback.length > 0 && (
                         <div className="pt-2 border-t border-[#EBEEF2] dark:border-[#202631] space-y-2">
@@ -1558,6 +1744,12 @@ export function SharesTab({
                                       {m.label}
                                     </span>
                                   </div>
+                                  {fb.fileName && (
+                                    <p className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white dark:bg-[#171C24] border border-[#E5E8EE] dark:border-[#262E3A] text-[10px] font-medium text-[#5B6472] dark:text-[#9AA3B2] max-w-full truncate">
+                                      <HugeiconsIcon icon={File02Icon} size={10} strokeWidth={2} className="shrink-0" />
+                                      <span className="truncate">{fb.fileName}</span>
+                                    </p>
+                                  )}
                                   {fb.comment && (
                                     <p className="text-[11px] text-[#4B5563] dark:text-[#C5CDD8] leading-relaxed whitespace-pre-wrap">
                                       {fb.comment}

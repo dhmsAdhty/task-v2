@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { Cancel01Icon, Logout01Icon, PlusSignIcon, ShieldCheckIcon } from '@hugeicons/core-free-icons';
 import type { User } from 'firebase/auth';
-import type { TabKey, UserProfile } from '../types';
+import type { DesignFile, FolderItem, TabKey, TaskItem, UserProfile, WeeklyNote } from '../types';
 import { LIMITS, clampInt, sanitizeString } from '../lib/validation';
 import {
   ACCENT_OPTIONS,
@@ -13,6 +13,9 @@ import {
 import { CustomSelect } from './CustomSelect';
 import { ConfirmModal } from './ConfirmModal';
 import { PWAInstallButton } from './PWAInstallButton';
+import { ImportMigrationCard } from './ImportMigrationCard';
+import { StorageAndBackupCard } from './StorageAndBackupCard';
+import { RecycleBinCard } from './RecycleBinCard';
 
 interface AccountTabProps {
   user: User;
@@ -29,6 +32,21 @@ interface AccountTabProps {
   }) => Promise<void>;
   onSignOut: () => Promise<void>;
   onToast: (message: string) => void;
+  files: DesignFile[];
+  allFiles: DesignFile[];
+  trashedFiles: DesignFile[];
+  folders: FolderItem[];
+  tasks: TaskItem[];
+  allTasks: TaskItem[];
+  trashedTasks: TaskItem[];
+  weeklyNotes: WeeklyNote[];
+  onRestoreFile: (file: DesignFile) => Promise<void>;
+  onRestoreTask: (task: TaskItem) => Promise<void>;
+  onPermanentDeleteFile: (file: DesignFile) => Promise<void>;
+  onPermanentDeleteTask: (task: TaskItem) => Promise<void>;
+  onEmptyTrash: () => Promise<void>;
+  onSeedSignedUrl: (storedName: string, url: string) => void;
+  onProfileCategoriesMerged: (categories: string[]) => void;
 }
 
 export function AccountTab({
@@ -40,6 +58,21 @@ export function AccountTab({
   onSaveProfile,
   onSignOut,
   onToast,
+  files,
+  allFiles,
+  trashedFiles,
+  folders,
+  tasks,
+  allTasks,
+  trashedTasks,
+  weeklyNotes,
+  onRestoreFile,
+  onRestoreTask,
+  onPermanentDeleteFile,
+  onPermanentDeleteTask,
+  onEmptyTrash,
+  onSeedSignedUrl,
+  onProfileCategoriesMerged,
 }: AccountTabProps) {
   const [displayName, setDisplayName] = useState(profile.displayName);
   const [workspaceName, setWorkspaceName] = useState(profile.workspaceName);
@@ -464,6 +497,37 @@ export function AccountTab({
           </button>
         </div>
       </form>
+
+      <StorageAndBackupCard
+        uid={user.uid}
+        profile={profile}
+        allFiles={allFiles}
+        allTasks={allTasks}
+        folders={folders}
+        weeklyNotes={weeklyNotes}
+        onToast={onToast}
+      />
+
+      <RecycleBinCard
+        trashedFiles={trashedFiles}
+        trashedTasks={trashedTasks}
+        onRestoreFile={onRestoreFile}
+        onRestoreTask={onRestoreTask}
+        onPermanentDeleteFile={onPermanentDeleteFile}
+        onPermanentDeleteTask={onPermanentDeleteTask}
+        onEmptyTrash={onEmptyTrash}
+      />
+
+      <ImportMigrationCard
+        uid={user.uid}
+        profile={profile}
+        existingFiles={files}
+        existingFolders={folders}
+        existingTasks={tasks}
+        onSeedSignedUrl={onSeedSignedUrl}
+        onProfileCategoriesMerged={onProfileCategoriesMerged}
+        onToast={onToast}
+      />
 
       <PWAInstallButton variant="card" onToast={onToast} />
 

@@ -127,6 +127,7 @@ export function FilesTab({
 }: FilesTabProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const directFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const localDirInputRef = useRef<HTMLInputElement | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
   const [draggingFileId, setDraggingFileId] = useState<string | null>(null);
@@ -520,6 +521,55 @@ export function FilesTab({
     void triggerUpload(Array.from(rawFiles), overrides);
     if (inputRef.current) inputRef.current.value = '';
     if (directFolderInputRef.current) directFolderInputRef.current.value = '';
+  };
+
+  const handleLocalFolderSelected = async (rawFiles: FileList | null) => {
+    if (!rawFiles || rawFiles.length === 0) return;
+    const allFiles = Array.from(rawFiles);
+    if (localDirInputRef.current) localDirInputRef.current.value = '';
+
+    const targetDate = openDate || uploadDate || selectedDate;
+    const baseSub = normalizeSubfolderPath(
+      openDate
+        ? openSubfolder
+        : uploadSubfolder === NEW_SUBFOLDER_SENTINEL
+          ? uploadNewSubfolderName
+          : uploadSubfolder
+    );
+    const activeCat = categories.includes(uploadCategory) ? uploadCategory : categories[0] || 'Feed';
+
+    // Group files by their relative folder path so subfolder structure is preserved
+    const grouped = new Map<string, File[]>();
+    for (const file of allFiles) {
+      if (file.name.startsWith('.')) continue; // skip OS hidden metadata like .DS_Store
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+      const segments = rel.split('/').filter(Boolean);
+      const dirPart = segments.length > 1 ? segments.slice(0, -1).join('/') : '';
+      const combined = normalizeSubfolderPath(baseSub ? `${baseSub}/${dirPart}` : dirPart);
+      const existing = grouped.get(combined);
+      if (existing) existing.push(file);
+      else grouped.set(combined, [file]);
+    }
+
+    if (grouped.size === 0) {
+      onToast?.('Tidak ada berkas valid di dalam folder tersebut.');
+      return;
+    }
+
+    setGroupMode('date');
+    setOpenDate(targetDate);
+    setOpenSubfolder(baseSub);
+
+    const totalFiles = Array.from(grouped.values()).reduce((sum, arr) => sum + arr.length, 0);
+    onToast?.(`Mengimpor ${totalFiles} berkas dari ${grouped.size} folder...`);
+    for (const [subPath, batch] of grouped.entries()) {
+      await onUploadFiles(batch, {
+        category: activeCat,
+        date: targetDate,
+        taskId: uploadTaskId,
+        subfolder: subPath,
+      });
+    }
   };
 
   const handleDropZone = (e: DragEvent<HTMLDivElement>) => {
@@ -1213,6 +1263,27 @@ export function FilesTab({
             <p className="text-[11px] text-[#6E7785] dark:text-[#8D97A7] mt-0.5">
               Gambar otomatis dikonversi ke WebP hemat · folder tanggal otomatis
             </p>
+            <div className="mt-3 flex items-center justify-center">
+              <input
+                ref={localDirInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                onChange={(e) => void handleLocalFolderSelected(e.target.files)}
+              />
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  localDirInputRef.current?.click();
+                }}
+                className="h-8 px-3 rounded-lg border border-[#D8DDE6] dark:border-[#2E3746] bg-white dark:bg-[#171C24] hover:bg-[#F3F5F8] dark:hover:bg-[#222936] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <HugeiconsIcon icon={FolderAddIcon} size={13} strokeWidth={1.9} />
+                Impor satu folder sekaligus
+              </button>
+            </div>
           </div>
         </div>
       </section>

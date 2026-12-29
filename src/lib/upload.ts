@@ -306,3 +306,178 @@ export function withDownloadParam(signedUrl: string, displayName: string): strin
   const sep = trimmed.includes('?') ? '&' : '?';
   return `${trimmed}${sep}download=1&name=${encodeURIComponent(displayName)}`;
 }
+
+export interface StorageUsageInfo {
+  usedBytes: number;
+  quotaBytes: number;
+  fileCount: number;
+  persistentSecret: boolean;
+}
+
+export async function fetchStorageUsage(): Promise<StorageUsageInfo> {
+  const token = await getAuthToken();
+  const res = await fetch('/api/storage/usage', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    throw new Error('Gagal memeriksa pemakaian penyimpanan.');
+  }
+  return (await res.json()) as StorageUsageInfo;
+}
+
+export interface OrphanCleanupResult {
+  orphanCount: number;
+  reclaimedBytes: number;
+  deletedCount: number;
+  dryRun: boolean;
+}
+
+export async function cleanupOrphanFiles(
+  referencedNames: string[],
+  dryRun: boolean
+): Promise<OrphanCleanupResult> {
+  const token = await getAuthToken();
+  const res = await fetch('/api/files/cleanup-orphans', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ referencedNames, dryRun }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || 'Gagal membersihkan file yatim.');
+  }
+  return (await res.json()) as OrphanCleanupResult;
+}
+
+/**
+ * Generates a compact WebP thumbnail from a signed raster image URL and attaches it on the server.
+ * Fails softly (returns empty string) if the browser cannot decode the format.
+ */
+export async function generateAndUploadThumbFromUrl(
+  signedUrl: string,
+  storedName: string,
+  ext: string
+): Promise<string> {
+  if (!isRasterExt(ext) && !CONVERTIBLE_TO_WEBP_EXTS.has(ext.toLowerCase())) return '';
+  if (!signedUrl || !storedName) return '';
+  try {
+    const resp = await fetch(signedUrl);
+    if (!resp.ok) return '';
+    const blob = await resp.blob();
+    const file = new File([blob], storedName, { type: blob.type || 'image/png' });
+    const loaded = await loadImageFromFile(file);
+    if (!loaded) return '';
+    let thumbBlob: Blob | null = null;
+    try {
+      thumbBlob = await canvasToWebpBlob(loaded.img, THUMB_MAX_DIMENSION, THUMB_QUALITY);
+    } finally {
+      loaded.revoke();
+    }
+    if (!thumbBlob) return '';
+
+    const token = await getAuthToken();
+    const fd = new FormData();
+    fd.append('thumb', thumbBlob, 'thumb.webp');
+    const uploadRes = await fetch(`/api/files/${encodeURIComponent(storedName)}/thumb`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: fd,
+    });
+    if (!uploadRes.ok) return '';
+    const data = (await uploadRes.json()) as { thumbName?: string; thumbUrl?: string };
+    if (data.thumbName && data.thumbUrl) {
+      signedUrlCache.set(data.thumbName, {
+        url: data.thumbUrl,
+        exp: Date.now() + 90 * 60 * 1000,
+      });
+      return data.thumbName;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+export async function exportFullBackupZip(
+  backup: Record<string, unknown>,
+  files: Array<{ storedName: string }>
+): Promise<void> {
+  const token = await getAuthToken();
+  const res = await fetch('/api/backup/export', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ backup, files }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || 'Gagal membuat backup penuh.');
+  }
+  const blob = await res.blob();
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `dhims-backup-${dateStamp}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+export interface ImportedZipResult {
+  mode: 'dhims-backup' | 'plain-zip';
+  restoredBackup: {
+    profile?: Record<string, unknown>;
+    tasks: Array<Record<string, unknown>>;
+    folders: Array<Record<string, unknown>>;
+    weeklyNotes: Array<Record<string, unknown>>;
+    files: Array<{
+      fileId: string;
+      name: string;
+      storedName: string;
+      thumbName: string;
+      category: string;
+      mimeType: string;
+      ext: string;
+      sizeBytes: number;
+      date: string;
+      subfolder: string;
+      taskId: string;
+    }>;
+  } | null;
+  extractedFiles: Array<{
+    fileId: string;
+    origEntryName: string;
+    name: string;
+    subfolder: string;
+    storedName: string;
+    mimeType: string;
+    ext: string;
+    sizeBytes: number;
+  }>;
+  skippedCount: number;
+  skipped: string[];
+}
+
+export async function importBackupOrPlainZip(zipFile: File): Promise<ImportedZipResult> {
+  const token = await getAuthToken();
+  const fd = new FormData();
+  fd.append('zip', zipFile, zipFile.name);
+  const res = await fetch('/api/backup/import-zip', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: fd,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || 'Gagal mengimpor arsip ZIP.');
+  }
+  return (await res.json()) as ImportedZipResult;
+}
+

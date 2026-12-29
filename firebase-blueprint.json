@@ -94,6 +94,11 @@
           "type": "string",
           "maxLength": 1000
         },
+        "deletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional soft-delete timestamp when moved to Recycle Bin."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -179,6 +184,11 @@
           "type": "string",
           "maxLength": 120,
           "description": "Normalized slash-separated subfolder path within the date folder (empty for root)."
+        },
+        "deletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional soft-delete timestamp when moved to Recycle Bin."
         },
         "createdAt": {
           "type": "string",

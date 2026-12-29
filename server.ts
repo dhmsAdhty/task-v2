@@ -3,11 +3,30 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import { ZipArchive } from 'archiver';
 import busboy from 'busboy';
 import crypto from 'crypto';
+import dns from 'dns';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
+import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import { getApps, getApp, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
+import {
+  buildContentDisposition,
+  extractZipEntryBuffer,
+  hashSharePin,
+  isPrivateIpAddress,
+  isShareExpired,
+  normalizeImportSubfolder,
+  parseZipCentralDirectory,
+  sanitizeCleanText,
+  sanitizeDisplayName,
+  sanitizeExpiresAt,
+  sanitizeZipFilename,
+  sanitizeZipFolder,
+  validateSharePinFormat,
+  verifySharePin,
+} from './server/securityHelpers.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,9 +34,15 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const UPLOAD_ROOT = path.resolve(__dirname, 'data', 'uploads');
 const SHARES_ROOT = path.resolve(__dirname, 'data', 'shares');
+const TEMP_ROOT = path.resolve(__dirname, 'data', 'tmp');
 const MAX_FILE_BYTES = 250 * 1024 * 1024; // 250 MB per design file
 const MAX_THUMB_BYTES = 2 * 1024 * 1024; // 2 MB thumbnail
+const MAX_BACKUP_ZIP_BYTES = 250 * 1024 * 1024; // 250 MB backup/import zip upload
+const USER_STORAGE_QUOTA_MB = Math.max(64, Math.min(100_000, Number(process.env.USER_STORAGE_QUOTA_MB) || 2048));
+const MAX_USER_STORAGE_BYTES = USER_STORAGE_QUOTA_MB * 1024 * 1024;
+const ORPHAN_GRACE_MS = 10 * 60 * 1000; // 10 minutes grace window
 const SIGN_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const HAS_PERSISTENT_SIGN_SECRET = Boolean(process.env.FILE_SIGN_SECRET?.trim());
 const SIGN_SECRET = process.env.FILE_SIGN_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 const SAFE_SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const SHARE_STATUSES = new Set(['pending', 'approved', 'revision']);
@@ -26,6 +51,7 @@ const MAX_SHARE_TASKS = 200;
 const MAX_SHARE_COMMENTS = 100;
 const MAX_SHARES_PER_OWNER = 50;
 const MAX_ZIP_ITEMS = 200;
+const MAX_BACKUP_ITEMS = 2000;
 const MAX_RATE_BUCKETS = 10_000;
 
 const ALLOWED_EXTS = new Set([
@@ -201,17 +227,146 @@ async function verifyUploadedFileSignature(filePath: string, ext: string): Promi
   }
 }
 
-function buildContentDisposition(disposition: 'inline' | 'attachment', rawName: string): string {
-  const cleaned = sanitizeDisplayName(rawName).replace(/[\r\n\0";\\]/g, '_');
-  const asciiFallback = cleaned.replace(/[^\x20-\x7e]/g, '_') || 'download';
-  const encoded = encodeURIComponent(cleaned).replace(/['()*]/g, (c) =>
-    '%' + c.charCodeAt(0).toString(16).toUpperCase()
-  );
-  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
-}
-
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+async function getUserStorageUsage(uid: string): Promise<{ usedBytes: number; fileCount: number }> {
+  const userDir = resolveUserDir(uid);
+  if (!userDir) return { usedBytes: 0, fileCount: 0 };
+  let entries: string[] = [];
+  try {
+    entries = await fs.promises.readdir(userDir);
+  } catch {
+    return { usedBytes: 0, fileCount: 0 };
+  }
+  let usedBytes = 0;
+  let fileCount = 0;
+  for (const name of entries) {
+    if (!SAFE_STORED_RE.test(name) || name.includes('..')) continue;
+    const p = resolveUserFile(uid, name);
+    if (!p) continue;
+    try {
+      const stat = await fs.promises.lstat(p);
+      if (!stat.isSymbolicLink() && stat.isFile()) {
+        usedBytes += stat.size;
+        fileCount += 1;
+      }
+    } catch {
+      // skip disappeared entries
+    }
+  }
+  return { usedBytes, fileCount };
+}
+
+const MAX_IMPORT_PAGES = 40;
+const MAX_IMPORT_FILES = 2000;
+const MAX_IMPORT_FOLDERS = 1000;
+const MAX_IMPORT_TASKS = 1000;
+
+async function validateExternalHttpsUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('URL sistem lama tidak valid.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('URL sistem lama wajib menggunakan HTTPS.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URL tidak boleh menyertakan kredensial tertanam.');
+  }
+  if (parsed.port && parsed.port !== '443') {
+    throw new Error('Hanya port standar HTTPS (443) yang diizinkan.');
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    net.isIP(hostname)
+  ) {
+    throw new Error('Alamat host tujuan tidak diizinkan demi keamanan.');
+  }
+
+  const records = await dns.promises.lookup(hostname, { all: true });
+  if (!records || records.length === 0) {
+    throw new Error('Domain sistem lama tidak dapat diresolusi.');
+  }
+  for (const rec of records) {
+    if (isPrivateIpAddress(rec.address)) {
+      throw new Error('Alamat IP tujuan bersifat privat dan diblokir demi keamanan.');
+    }
+  }
+  return parsed;
+}
+
+async function safeExternalFetch(
+  initialUrl: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  expectedOrigin?: string
+): Promise<{ response: globalThis.Response; finalUrl: URL }> {
+  let currentUrl = await validateExternalHttpsUrl(initialUrl);
+  if (expectedOrigin && currentUrl.origin !== expectedOrigin) {
+    throw new Error('Tautan berkas harus berasal dari domain yang sama dengan sistem lama.');
+  }
+
+  for (let hop = 0; hop <= 3; hop += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let response: globalThis.Response;
+    try {
+      response = await fetch(currentUrl.toString(), {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location || hop === 3) {
+        throw new Error('Terlalu banyak pengalihan URL dari server sumber.');
+      }
+      const nextUrl = await validateExternalHttpsUrl(new URL(location, currentUrl).toString());
+      if (expectedOrigin && nextUrl.origin !== expectedOrigin) {
+        throw new Error('Pengalihan ke domain berbeda diblokir demi keamanan.');
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return { response, finalUrl: currentUrl };
+  }
+
+  throw new Error('Gagal menghubungi server sumber.');
+}
+
+
+function normalizeImportDate(raw: unknown): string {
+  if (typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.trim())) {
+    return raw.trim();
+  }
+  return new Date().toISOString().slice(0, 10);
+}
+
+function normalizeBaseManifestUrl(rawBase: string): { origin: string; manifestUrl: string } {
+  const trimmed = rawBase.trim().replace(/\/+$/, '');
+  const parsed = new URL(trimmed);
+  const pathClean = parsed.pathname.replace(/\/+$/, '');
+  const manifestPath = pathClean.endsWith('/api/export/manifest')
+    ? pathClean
+    : `${pathClean}/api/export/manifest`;
+  return {
+    origin: parsed.origin,
+    manifestUrl: `${parsed.origin}${manifestPath}`,
+  };
 }
 
 function signFileToken(uid: string, storedName: string, exp: number): string {
@@ -253,36 +408,9 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
   next();
 }
 
-function sanitizeDisplayName(rawName: string): string {
-  const base = path.basename(rawName || 'design-file').replace(/[\u0000-\u001f\u007f]/g, '').trim();
-  return (base || 'design-file').slice(0, 200);
-}
-
 function getExt(name: string): string {
   const ext = path.extname(name).toLowerCase().replace('.', '');
   return ext.slice(0, 16);
-}
-
-function sanitizeCleanText(raw: unknown, maxLen: number): string {
-  if (typeof raw !== 'string') return '';
-  return raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, maxLen);
-}
-
-function sanitizeZipFilename(rawName: string): string {
-  const base = sanitizeDisplayName(rawName).replace(/[\\/:*?"<>|]/g, '_');
-  const clean = base.replace(/\.zip$/i, '').trim() || 'dhims-arsip';
-  return `${clean.slice(0, 80)}.zip`;
-}
-
-function sanitizeZipFolder(rawFolder: unknown): string {
-  if (typeof rawFolder !== 'string') return '';
-  return rawFolder
-    .replace(/\\/g, '/')
-    .split('/')
-    .map((seg) => seg.replace(/[\u0000-\u001f\u007f:*?"<>|]/g, '').trim())
-    .filter((seg) => seg && seg !== '.' && seg !== '..')
-    .slice(0, 5)
-    .join('/');
 }
 
 interface StoredShareFile {
@@ -309,6 +437,8 @@ interface StoredShareFeedback {
   author: string;
   status: 'pending' | 'approved' | 'revision';
   comment: string;
+  fileId?: string;
+  fileName?: string;
   createdAt: string;
 }
 
@@ -325,6 +455,9 @@ interface StoredShare {
   tasks: StoredShareTask[];
   status: 'pending' | 'approved' | 'revision';
   feedback: StoredShareFeedback[];
+  expiresAt?: string | null;
+  pinSalt?: string;
+  pinHash?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -403,6 +536,8 @@ function toPublicShareResponse(record: StoredShare) {
     tasks: record.tasks,
     status: record.status,
     feedback: record.feedback,
+    hasPin: Boolean(record.pinHash && record.pinSalt),
+    expiresAt: record.expiresAt || null,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
@@ -519,6 +654,7 @@ function rateLimitMiddleware(scope: string, maxRequests: number, windowMs: numbe
 }
 
 const checkFeedbackRate = createRateLimiter('feedback', 15, 10 * 60 * 1000);
+const checkSharePinRate = createRateLimiter('sharePin', 10, 10 * 60 * 1000);
 
 // Periodically purge expired rate-limit entries so memory stays bounded
 setInterval(() => {
@@ -531,6 +667,7 @@ setInterval(() => {
 async function startServer(): Promise<void> {
   ensureDir(UPLOAD_ROOT);
   ensureDir(SHARES_ROOT);
+  ensureDir(TEMP_ROOT);
 
   if (!process.env.FILE_SIGN_SECRET?.trim() && process.env.NODE_ENV === 'production') {
     console.warn('[security] FILE_SIGN_SECRET is not set; using ephemeral key (signed URLs reset on restart).');
@@ -784,6 +921,18 @@ async function startServer(): Promise<void> {
         }
       }
 
+      // Enforce per-account storage quota
+      const usage = await getUserStorageUsage(uid);
+      if (usage.usedBytes > MAX_USER_STORAGE_BYTES) {
+        cleanup();
+        if (!res.headersSent) {
+          res.status(413).json({
+            error: `Kuota penyimpanan akun (${USER_STORAGE_QUOTA_MB} MB) telah penuh. Hapus file lama di Tempat Sampah terlebih dahulu.`,
+          });
+        }
+        return;
+      }
+
       const uploadMs = Math.max(1, Math.min(600000, Date.now() - startedAt));
       const exp = Date.now() + SIGN_TTL_MS;
       const sig = signFileToken(uid, storedName, exp);
@@ -934,6 +1083,503 @@ async function startServer(): Promise<void> {
     }
   );
 
+  // Owner: inspect disk storage usage, quota, and signing-secret persistence status
+  app.get(
+    '/api/storage/usage',
+    rateLimitMiddleware('storageRead', 60, 5 * 60 * 1000),
+    requireAuth,
+    async (req: AuthedRequest, res: Response) => {
+      const uid = req.uid!;
+      const usage = await getUserStorageUsage(uid);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        usedBytes: usage.usedBytes,
+        quotaBytes: MAX_USER_STORAGE_BYTES,
+        fileCount: usage.fileCount,
+        persistentSecret: HAS_PERSISTENT_SIGN_SECRET,
+      });
+    }
+  );
+
+  // Owner: preview or delete orphan disk files not referenced by Firestore (caller includes trashed files!)
+  app.post(
+    '/api/files/cleanup-orphans',
+    rateLimitMiddleware('storageWrite', 20, 10 * 60 * 1000),
+    express.json({ limit: '500kb' }),
+    requireAuth,
+    async (req: AuthedRequest, res: Response) => {
+      const uid = req.uid!;
+      if (!isPlainObject(req.body)) {
+        res.status(400).json({ error: 'Format permintaan tidak valid.' });
+        return;
+      }
+      const userDir = resolveUserDir(uid);
+      if (!userDir) {
+        res.status(400).json({ error: 'ID pengguna tidak valid.' });
+        return;
+      }
+      const dryRun = Boolean(req.body.dryRun);
+      const rawRefs = Array.isArray(req.body.referencedNames) ? req.body.referencedNames : [];
+      const referenced = new Set<string>();
+      for (const r of rawRefs.slice(0, 10_000)) {
+        if (typeof r === 'string' && SAFE_STORED_RE.test(r) && !r.includes('..')) {
+          referenced.add(r);
+        }
+      }
+
+      let entries: string[] = [];
+      try {
+        entries = await fs.promises.readdir(userDir);
+      } catch {
+        res.json({ orphanCount: 0, reclaimedBytes: 0, deletedCount: 0, dryRun });
+        return;
+      }
+
+      const now = Date.now();
+      let orphanCount = 0;
+      let reclaimedBytes = 0;
+      let deletedCount = 0;
+
+      for (const name of entries) {
+        if (!SAFE_STORED_RE.test(name) || name.includes('..')) continue;
+        if (referenced.has(name)) continue;
+        const p = resolveUserFile(uid, name);
+        if (!p) continue;
+        try {
+          const stat = await fs.promises.lstat(p);
+          if (stat.isSymbolicLink() || !stat.isFile()) continue;
+          if (now - stat.mtimeMs < ORPHAN_GRACE_MS) continue;
+          orphanCount += 1;
+          reclaimedBytes += stat.size;
+          if (!dryRun) {
+            await fs.promises.unlink(p);
+            deletedCount += 1;
+          }
+        } catch {
+          // ignore race
+        }
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ orphanCount, reclaimedBytes, deletedCount, dryRun });
+    }
+  );
+
+  // Owner: attach a verified WebP thumbnail to an existing stored raster file (e.g. after legacy import)
+  app.post(
+    '/api/files/:storedName/thumb',
+    rateLimitMiddleware('upload', 120, 10 * 60 * 1000),
+    requireAuth,
+    (req: AuthedRequest, res: Response) => {
+      const uid = req.uid!;
+      const storedName = String(req.params.storedName || '');
+      const mainPath = resolveUserFile(uid, storedName);
+      if (!mainPath || !isRegularSafeFile(mainPath)) {
+        res.status(404).json({ error: 'File utama tidak ditemukan.' });
+        return;
+      }
+      const dotIdx = storedName.lastIndexOf('.');
+      const stem = dotIdx > 0 ? storedName.slice(0, dotIdx) : storedName;
+      if (!/^[a-zA-Z0-9_-]{4,128}$/.test(stem)) {
+        res.status(400).json({ error: 'Nama file utama tidak valid.' });
+        return;
+      }
+      const thumbName = `${stem}_thumb.webp`;
+      const thumbPath = resolveUserFile(uid, thumbName);
+      if (!thumbPath) {
+        res.status(400).json({ error: 'Tujuan thumbnail tidak valid.' });
+        return;
+      }
+
+      let bb: ReturnType<typeof busboy>;
+      try {
+        bb = busboy({
+          headers: req.headers,
+          limits: { files: 1, fields: 2, fileSize: MAX_THUMB_BYTES },
+        });
+      } catch {
+        res.status(400).json({ error: 'Format unggahan thumbnail tidak valid.' });
+        return;
+      }
+
+      let saved = false;
+      let overflow = false;
+      let writePromise: Promise<void> | null = null;
+      const cleanup = () => {
+        fs.promises.unlink(thumbPath).catch(() => {});
+      };
+
+      bb.on('file', (fieldName, stream) => {
+        if (fieldName !== 'thumb' || saved) {
+          stream.resume();
+          return;
+        }
+        saved = true;
+        let bytes = 0;
+        const out = fs.createWriteStream(thumbPath);
+        writePromise = new Promise<void>((resolve, reject) => {
+          stream.on('data', (chunk: Buffer) => {
+            bytes += chunk.length;
+            if (bytes > MAX_THUMB_BYTES) {
+              overflow = true;
+              out.destroy();
+              resolve();
+            }
+          });
+          stream.on('limit', () => {
+            overflow = true;
+            out.destroy();
+            resolve();
+          });
+          stream.on('error', (err) => {
+            out.destroy();
+            reject(err);
+          });
+          out.on('error', reject);
+          out.on('finish', resolve);
+          stream.pipe(out);
+        });
+      });
+
+      bb.on('error', () => {
+        cleanup();
+        if (!res.headersSent) res.status(400).json({ error: 'Gagal memproses thumbnail.' });
+      });
+
+      bb.on('finish', async () => {
+        try {
+          if (writePromise) await writePromise;
+        } catch {
+          cleanup();
+          if (!res.headersSent) res.status(500).json({ error: 'Gagal menyimpan thumbnail.' });
+          return;
+        }
+        if (!saved || overflow || !isRegularSafeFile(thumbPath)) {
+          cleanup();
+          if (!res.headersSent) res.status(400).json({ error: 'Thumbnail tidak valid atau melebihi 2 MB.' });
+          return;
+        }
+        const valid = isValidWebpHeader(await readFilePrefix(thumbPath, 16));
+        if (!valid) {
+          cleanup();
+          if (!res.headersSent) res.status(400).json({ error: 'Format thumbnail wajib WebP yang valid.' });
+          return;
+        }
+        const exp = Date.now() + SIGN_TTL_MS;
+        const sig = signFileToken(uid, thumbName, exp);
+        res.status(201).json({
+          thumbName,
+          thumbUrl: `/api/files/${encodeURIComponent(uid)}/${encodeURIComponent(thumbName)}?exp=${exp}&sig=${sig}`,
+        });
+      });
+
+      req.pipe(bb);
+    }
+  );
+
+  // Owner: full workspace backup export (dhims-backup.json + all referenced files inside one streaming ZIP)
+  app.post(
+    '/api/backup/export',
+    rateLimitMiddleware('backupExport', 10, 10 * 60 * 1000),
+    express.json({ limit: '5mb' }),
+    requireAuth,
+    (req: AuthedRequest, res: Response) => {
+      const uid = req.uid!;
+      if (!isPlainObject(req.body)) {
+        res.status(400).json({ error: 'Format data backup tidak valid.' });
+        return;
+      }
+      const backupObj = isPlainObject(req.body.backup) ? req.body.backup : {};
+      const rawFiles = Array.isArray(req.body.files) ? req.body.files : [];
+
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const zipName = sanitizeZipFilename(`dhims-backup-${dateStamp}`);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      res.setHeader('Content-Disposition', buildContentDisposition('attachment', zipName));
+
+      const archive = new ZipArchive({ zlib: { level: 5 } });
+      archive.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Gagal membuat arsip backup ZIP.' });
+        } else {
+          res.end();
+        }
+      });
+      archive.pipe(res);
+
+      const jsonContent = JSON.stringify(
+        {
+          format: 'dhims-backup',
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          ...backupObj,
+        },
+        null,
+        2
+      );
+      archive.append(jsonContent, { name: 'dhims-backup.json' });
+
+      const addedStored = new Set<string>();
+      for (const item of rawFiles.slice(0, MAX_BACKUP_ITEMS)) {
+        if (!isPlainObject(item)) continue;
+        const storedName = typeof item.storedName === 'string' ? item.storedName : '';
+        if (!storedName || addedStored.has(storedName)) continue;
+        const filePath = resolveUserFile(uid, storedName);
+        if (!filePath || !isRegularSafeFile(filePath)) continue;
+        addedStored.add(storedName);
+        archive.file(filePath, { name: `files/${storedName}` });
+      }
+
+      void archive.finalize();
+    }
+  );
+
+  // Owner: import a .dhims backup ZIP or any plain ZIP archive of design files safely
+  app.post(
+    '/api/backup/import-zip',
+    rateLimitMiddleware('backupImport', 10, 10 * 60 * 1000),
+    requireAuth,
+    (req: AuthedRequest, res: Response) => {
+      const uid = req.uid!;
+      const userDir = resolveUserDir(uid);
+      if (!userDir) {
+        res.status(400).json({ error: 'ID pengguna tidak valid.' });
+        return;
+      }
+      ensureDir(userDir);
+      ensureDir(TEMP_ROOT);
+
+      const tmpZipPath = path.resolve(TEMP_ROOT, `${crypto.randomBytes(16).toString('hex')}.zip`);
+      let bb: ReturnType<typeof busboy>;
+      try {
+        bb = busboy({
+          headers: req.headers,
+          limits: { files: 1, fields: 2, fileSize: MAX_BACKUP_ZIP_BYTES },
+        });
+      } catch {
+        res.status(400).json({ error: 'Format unggahan ZIP tidak valid.' });
+        return;
+      }
+
+      let gotFile = false;
+      let overflow = false;
+      let writePromise: Promise<void> | null = null;
+      const cleanupTmp = () => {
+        fs.promises.unlink(tmpZipPath).catch(() => {});
+      };
+
+      bb.on('file', (fieldName, stream) => {
+        if (fieldName !== 'zip' || gotFile) {
+          stream.resume();
+          return;
+        }
+        gotFile = true;
+        let bytes = 0;
+        const out = fs.createWriteStream(tmpZipPath);
+        writePromise = new Promise<void>((resolve, reject) => {
+          stream.on('data', (chunk: Buffer) => {
+            bytes += chunk.length;
+            if (bytes > MAX_BACKUP_ZIP_BYTES) {
+              overflow = true;
+              out.destroy();
+              resolve();
+            }
+          });
+          stream.on('limit', () => {
+            overflow = true;
+            out.destroy();
+            resolve();
+          });
+          stream.on('error', (err) => {
+            out.destroy();
+            reject(err);
+          });
+          out.on('error', reject);
+          out.on('finish', resolve);
+          stream.pipe(out);
+        });
+      });
+
+      bb.on('error', () => {
+        cleanupTmp();
+        if (!res.headersSent) res.status(400).json({ error: 'Gagal menerima berkas ZIP.' });
+      });
+
+      bb.on('finish', async () => {
+        const createdStoredPaths: string[] = [];
+        try {
+          if (writePromise) await writePromise;
+          if (!gotFile || overflow || !isRegularSafeFile(tmpZipPath)) {
+            res.status(400).json({ error: overflow ? 'Ukuran arsip ZIP melebihi 250 MB.' : 'Berkas ZIP tidak ditemukan.' });
+            return;
+          }
+          const zipSigErr = await verifyUploadedFileSignature(tmpZipPath, 'zip');
+          if (zipSigErr) {
+            res.status(400).json({ error: zipSigErr });
+            return;
+          }
+
+          const zipBuf = await fs.promises.readFile(tmpZipPath);
+          const entries = parseZipCentralDirectory(zipBuf, {
+            maxEntries: 300,
+            maxEntryBytes: MAX_FILE_BYTES,
+            maxTotalBytes: 500 * 1024 * 1024,
+          });
+
+          const usage = await getUserStorageUsage(uid);
+          let runningBytes = usage.usedBytes;
+
+          let backupMeta: Record<string, unknown> | null = null;
+          const storedByZipName = new Map<string, { fileId: string; storedName: string; ext: string; mimeType: string; sizeBytes: number }>();
+          const extractedFiles: Array<{
+            fileId: string;
+            origEntryName: string;
+            name: string;
+            subfolder: string;
+            storedName: string;
+            mimeType: string;
+            ext: string;
+            sizeBytes: number;
+          }> = [];
+          const skipped: string[] = [];
+
+          // Parse dhims-backup.json first if present
+          const manifestEntry = entries.find((e) => e.entryName === 'dhims-backup.json');
+          if (manifestEntry && manifestEntry.uncompressedSize <= 10 * 1024 * 1024) {
+            try {
+              const rawJson = extractZipEntryBuffer(zipBuf, manifestEntry, 10 * 1024 * 1024).toString('utf8');
+              const parsed = JSON.parse(rawJson);
+              if (isPlainObject(parsed) && parsed.format === 'dhims-backup') {
+                backupMeta = parsed;
+              }
+            } catch {
+              // treat as plain ZIP if manifest unreadable
+            }
+          }
+
+          const todayStr = new Date().toISOString().slice(0, 10);
+          for (const entry of entries) {
+            if (entry.entryName === 'dhims-backup.json') continue;
+            const rawBase = path.basename(entry.entryName);
+            const ext = getExt(rawBase);
+            if (!ext || !ALLOWED_EXTS.has(ext)) {
+              skipped.push(rawBase);
+              continue;
+            }
+            if (runningBytes + entry.uncompressedSize > MAX_USER_STORAGE_BYTES) {
+              skipped.push(`${rawBase} (kuota penuh)`);
+              continue;
+            }
+
+            const data = extractZipEntryBuffer(zipBuf, entry, MAX_FILE_BYTES);
+            const fileId = crypto.randomBytes(12).toString('hex');
+            const newStoredName = `${fileId}.${ext}`;
+            const destPath = resolveUserFile(uid, newStoredName);
+            if (!destPath) continue;
+
+            await fs.promises.writeFile(destPath, data);
+            const sigErr = await verifyUploadedFileSignature(destPath, ext);
+            if (sigErr) {
+              await fs.promises.unlink(destPath).catch(() => {});
+              skipped.push(`${rawBase} (format tidak valid)`);
+              continue;
+            }
+
+            createdStoredPaths.push(destPath);
+            runningBytes += data.length;
+            const mimeType = EXT_MIME_MAP[ext] || 'application/octet-stream';
+            storedByZipName.set(entry.entryName, {
+              fileId,
+              storedName: newStoredName,
+              ext,
+              mimeType,
+              sizeBytes: data.length,
+            });
+
+            if (!entry.entryName.startsWith('files/')) {
+              const dirPart = path.posix.dirname(entry.entryName);
+              const subfolder = dirPart === '.' ? '' : normalizeImportSubfolder(dirPart);
+              extractedFiles.push({
+                fileId,
+                origEntryName: entry.entryName,
+                name: sanitizeDisplayName(rawBase),
+                subfolder,
+                storedName: newStoredName,
+                mimeType,
+                ext,
+                sizeBytes: data.length,
+              });
+            }
+          }
+
+          // Remap backup manifest files to newly generated storedNames if this was a .dhims backup ZIP
+          let restoredBackup: {
+            profile?: Record<string, unknown>;
+            tasks: Array<Record<string, unknown>>;
+            folders: Array<Record<string, unknown>>;
+            weeklyNotes: Array<Record<string, unknown>>;
+            files: Array<Record<string, unknown>>;
+          } | null = null;
+
+          if (backupMeta) {
+            const rawMetaFiles = Array.isArray(backupMeta.files) ? backupMeta.files : [];
+            const mappedFiles: Array<Record<string, unknown>> = [];
+            for (const f of rawMetaFiles.slice(0, MAX_BACKUP_ITEMS)) {
+              if (!isPlainObject(f)) continue;
+              const oldStored = typeof f.storedName === 'string' ? f.storedName : '';
+              const mapped = storedByZipName.get(`files/${oldStored}`);
+              if (!mapped) continue;
+              mappedFiles.push({
+                fileId: mapped.fileId,
+                name: sanitizeDisplayName(typeof f.name === 'string' ? f.name : oldStored),
+                storedName: mapped.storedName,
+                thumbName: '',
+                category: sanitizeCleanText(f.category, 40) || 'Umum',
+                mimeType: mapped.mimeType,
+                ext: mapped.ext,
+                sizeBytes: mapped.sizeBytes,
+                date: typeof f.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(f.date) ? f.date : todayStr,
+                subfolder: normalizeImportSubfolder(f.subfolder),
+                taskId: sanitizeCleanText(f.taskId, 128),
+              });
+            }
+            restoredBackup = {
+              profile: isPlainObject(backupMeta.profile) ? backupMeta.profile : undefined,
+              tasks: Array.isArray(backupMeta.tasks) ? backupMeta.tasks.filter(isPlainObject).slice(0, 2000) : [],
+              folders: Array.isArray(backupMeta.folders) ? backupMeta.folders.filter(isPlainObject).slice(0, 1000) : [],
+              weeklyNotes: Array.isArray(backupMeta.weeklyNotes) ? backupMeta.weeklyNotes.filter(isPlainObject).slice(0, 500) : [],
+              files: mappedFiles,
+            };
+          }
+
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(201).json({
+            mode: restoredBackup ? 'dhims-backup' : 'plain-zip',
+            restoredBackup,
+            extractedFiles,
+            skippedCount: skipped.length,
+            skipped: skipped.slice(0, 20),
+          });
+        } catch (err) {
+          for (const p of createdStoredPaths) {
+            await fs.promises.unlink(p).catch(() => {});
+          }
+          if (!res.headersSent) {
+            res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal membaca arsip ZIP.' });
+          }
+        } finally {
+          cleanupTmp();
+        }
+      });
+
+      req.pipe(bb);
+    }
+  );
+
   // Owner: list active weekly report share links & latest client feedback
   app.get(
     '/api/shares/mine',
@@ -1018,6 +1664,39 @@ async function startServer(): Promise<void> {
     }
     const nowIso = new Date().toISOString();
 
+    // Optional expiry date (null/empty clears expiry)
+    let expiresAt: string | null = existing?.expiresAt || null;
+    if (Object.prototype.hasOwnProperty.call(req.body, 'expiresAt')) {
+      const rawExp = req.body.expiresAt;
+      if (rawExp === null || rawExp === '') {
+        expiresAt = null;
+      } else {
+        const parsedExp = sanitizeExpiresAt(rawExp);
+        if (!parsedExp) {
+          res.status(400).json({ error: 'Format tanggal kedaluwarsa tidak valid.' });
+          return;
+        }
+        expiresAt = parsedExp;
+      }
+    }
+
+    // Optional PIN protection (hashed with scrypt + random salt; never logged or returned)
+    let pinSalt = existing?.pinSalt;
+    let pinHash = existing?.pinHash;
+    if (req.body.clearPin === true) {
+      pinSalt = undefined;
+      pinHash = undefined;
+    } else if (typeof req.body.pin === 'string' && req.body.pin.trim().length > 0) {
+      const validPin = validateSharePinFormat(req.body.pin);
+      if (!validPin) {
+        res.status(400).json({ error: 'PIN proteksi harus terdiri dari 4 hingga 24 karakter.' });
+        return;
+      }
+      const hashed = hashSharePin(validPin);
+      pinSalt = hashed.pinSalt;
+      pinHash = hashed.pinHash;
+    }
+
     const record: StoredShare = {
       token: existing ? existing.token : crypto.randomBytes(18).toString('base64url'),
       ownerId: uid,
@@ -1031,6 +1710,9 @@ async function startServer(): Promise<void> {
       tasks: cleanTasks,
       status: existing ? existing.status : 'pending',
       feedback: existing ? existing.feedback : [],
+      expiresAt,
+      pinSalt,
+      pinHash,
       createdAt: existing ? existing.createdAt : nowIso,
       updatedAt: nowIso,
     };
@@ -1063,7 +1745,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  // Public read-only weekly report gallery (no login required)
+  // Public read-only weekly report gallery (supports optional expiry & PIN)
   app.get(
     '/api/shares/:token',
     rateLimitMiddleware('shareRead', 120, 5 * 60 * 1000),
@@ -1074,12 +1756,45 @@ async function startServer(): Promise<void> {
         res.status(404).json({ error: 'Tautan laporan tidak ditemukan atau sudah dicabut.' });
         return;
       }
+      if (isShareExpired(record.expiresAt)) {
+        res.status(410).json({ error: 'Tautan laporan ini sudah kedaluwarsa.', expired: true });
+        return;
+      }
+      if (record.pinHash && record.pinSalt) {
+        const providedPin = typeof req.headers['x-share-pin'] === 'string' ? req.headers['x-share-pin'] : '';
+        if (!providedPin) {
+          res.status(401).json({
+            error: 'PIN diperlukan untuk membuka laporan ini.',
+            requiresPin: true,
+            weekLabel: record.weekLabel,
+            workspaceName: record.workspaceName,
+          });
+          return;
+        }
+        const pinKey = `${getClientIp(req)}:${token}`;
+        if (!checkSharePinRate(pinKey)) {
+          res.status(429).json({
+            error: 'Terlalu banyak percobaan PIN. Silakan tunggu 10 menit lagi.',
+            requiresPin: true,
+          });
+          return;
+        }
+        if (!verifySharePin(providedPin, record.pinSalt, record.pinHash)) {
+          res.status(401).json({
+            error: 'PIN salah. Silakan periksa kembali kode akses dari desainer.',
+            requiresPin: true,
+            weekLabel: record.weekLabel,
+            workspaceName: record.workspaceName,
+          });
+          return;
+        }
+      }
       res.setHeader('Cache-Control', 'no-store');
       res.json({ share: toPublicShareResponse(record) });
     }
   );
 
-  // Public client ZIP download for shared report
+  // Public client ZIP download for shared report (enforces expiry & PIN)
   app.get(
     '/api/shares/:token/zip',
     rateLimitMiddleware('zip', 20, 5 * 60 * 1000),
@@ -1089,6 +1804,20 @@ async function startServer(): Promise<void> {
       if (!record) {
         res.status(404).json({ error: 'Tautan laporan tidak ditemukan atau sudah dicabut.' });
         return;
+      }
+      if (isShareExpired(record.expiresAt)) {
+        res.status(410).json({ error: 'Tautan laporan ini sudah kedaluwarsa.' });
+        return;
+      }
+      if (record.pinHash && record.pinSalt) {
+        const headerPin = typeof req.headers['x-share-pin'] === 'string' ? req.headers['x-share-pin'] : '';
+        const queryPin = typeof req.query.pin === 'string' ? req.query.pin : '';
+        const providedPin = headerPin || queryPin;
+        const pinKey = `${getClientIp(req)}:${token}`;
+        if (!providedPin || !checkSharePinRate(pinKey) || !verifySharePin(providedPin, record.pinSalt, record.pinHash)) {
+          res.status(401).json({ error: 'PIN diperlukan atau tidak sesuai untuk mengunduh arsip ini.' });
+          return;
+        }
       }
       const archiveName = `dhims-${record.weekLabel.toLowerCase().replace(/\s+/g, '-')}`;
       streamZipResponse(
@@ -1100,7 +1829,7 @@ async function startServer(): Promise<void> {
     }
   );
 
-  // Public client comment & approval submission
+  // Public client comment & approval submission (enforces expiry, PIN, optional file target)
   app.post('/api/shares/:token/feedback', express.json({ limit: '30kb' }), async (req: Request, res: Response) => {
     const token = String(req.params.token || '');
     const ip = getClientIp(req);
@@ -1116,6 +1845,20 @@ async function startServer(): Promise<void> {
     if (!record) {
       res.status(404).json({ error: 'Tautan laporan tidak ditemukan atau sudah dicabut.' });
       return;
+    }
+    if (isShareExpired(record.expiresAt)) {
+      res.status(410).json({ error: 'Tautan laporan ini sudah kedaluwarsa.' });
+      return;
+    }
+    if (record.pinHash && record.pinSalt) {
+      const headerPin = typeof req.headers['x-share-pin'] === 'string' ? req.headers['x-share-pin'] : '';
+      const bodyPin = typeof req.body.pin === 'string' ? req.body.pin : '';
+      const providedPin = headerPin || bodyPin;
+      const pinKey = `${ip}:${token}`;
+      if (!providedPin || !checkSharePinRate(pinKey) || !verifySharePin(providedPin, record.pinSalt, record.pinHash)) {
+        res.status(401).json({ error: 'PIN diperlukan atau tidak sesuai untuk mengirim tanggapan.' });
+        return;
+      }
     }
 
     const author = sanitizeCleanText(req.body?.author, 80);
@@ -1138,11 +1881,23 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    // Optional per-file comment target verified against snapshot files
+    let fileId: string | undefined;
+    let fileName: string | undefined;
+    if (typeof req.body?.fileId === 'string' && req.body.fileId.trim()) {
+      const match = record.files.find((f) => f.id === req.body.fileId.trim());
+      if (match) {
+        fileId = match.id;
+        fileName = match.name;
+      }
+    }
+
     const item: StoredShareFeedback = {
       id: crypto.randomBytes(6).toString('hex'),
       author,
       status,
       comment,
+      ...(fileId ? { fileId, fileName } : {}),
       createdAt: new Date().toISOString(),
     };
 
@@ -1153,6 +1908,444 @@ async function startServer(): Promise<void> {
 
     res.status(201).json({ status: record.status, feedback: record.feedback });
   });
+
+  // Owner: scan legacy export manifest API for safe preview before copying data
+  app.post(
+    '/api/import/preview',
+    rateLimitMiddleware('importPreview', 15, 10 * 60 * 1000),
+    express.json({ limit: '50kb' }),
+    requireAuth,
+    async (req: AuthedRequest, res: Response) => {
+      if (!isPlainObject(req.body)) {
+        res.status(400).json({ error: 'Format permintaan tidak valid.' });
+        return;
+      }
+      const rawBaseUrl = typeof req.body.baseUrl === 'string' ? req.body.baseUrl.trim() : '';
+      const rawToken = typeof req.body.token === 'string' ? req.body.token.trim().slice(0, 512) : '';
+
+      if (!rawBaseUrl) {
+        res.status(400).json({ error: 'Mohon masukkan URL sistem lama.' });
+        return;
+      }
+
+      let origin = '';
+      let manifestUrl = '';
+      try {
+        await validateExternalHttpsUrl(rawBaseUrl);
+        const normalized = normalizeBaseManifestUrl(rawBaseUrl);
+        origin = normalized.origin;
+        manifestUrl = normalized.manifestUrl;
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'URL tidak valid.' });
+        return;
+      }
+
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        'User-Agent': 'dhims-migrator/1.0',
+      };
+      if (rawToken) {
+        headers.Authorization = `Bearer ${rawToken}`;
+      }
+
+      const foldersOut: Array<{ date: string; name: string; path: string; parentPath: string }> = [];
+      const folderKeys = new Set<string>();
+      const filesOut: Array<{
+        id: string;
+        name: string;
+        category: string;
+        date: string;
+        subfolder: string;
+        ext: string;
+        mimeType: string;
+        sizeBytes: number;
+        downloadUrl: string;
+        supported: boolean;
+        oversized: boolean;
+      }> = [];
+      const fileKeys = new Set<string>();
+      const tasksOut: Array<{
+        id: string;
+        title: string;
+        category: string;
+        status: 'todo' | 'in_progress' | 'done';
+        date: string;
+      }> = [];
+      const taskKeys = new Set<string>();
+
+      let exportedAt = '';
+      let cursor: string | null = null;
+      let truncated = false;
+
+      const extractUpstreamError = async (resp: globalThis.Response): Promise<string> => {
+        try {
+          const text = (await resp.text()).slice(0, 2000);
+          const json = JSON.parse(text) as { error?: unknown; message?: unknown };
+          const raw =
+            typeof json?.error === 'string'
+              ? json.error
+              : typeof json?.message === 'string'
+                ? json.message
+                : '';
+          return sanitizeCleanText(raw, 180);
+        } catch {
+          return '';
+        }
+      };
+
+      try {
+        for (let page = 0; page < MAX_IMPORT_PAGES; page += 1) {
+          const pageUrl = new URL(manifestUrl);
+          pageUrl.searchParams.set('limit', '50');
+          if (cursor) {
+            pageUrl.searchParams.set('cursor', cursor);
+          }
+
+          const { response } = await safeExternalFetch(pageUrl.toString(), headers, 20_000, origin);
+          if (response.status === 401 || response.status === 403) {
+            const upstreamErr = await extractUpstreamError(response);
+            res.status(401).json({
+              error: upstreamErr
+                ? `Token ditolak sistem lama (${response.status}): ${upstreamErr}`
+                : 'Token ekspor ditolak oleh sistem lama. Periksa kembali EXPORT_API_TOKEN Anda.',
+            });
+            return;
+          }
+          if (response.status === 404) {
+            res.status(404).json({
+              error: 'Endpoint /api/export/manifest tidak ditemukan di URL tersebut.',
+            });
+            return;
+          }
+          if (response.status === 503) {
+            const upstreamErr = await extractUpstreamError(response);
+            res.status(502).json({
+              error: upstreamErr
+                ? `Sistem lama (503): ${upstreamErr}`
+                : 'API ekspor di sistem lama belum diaktifkan (EXPORT_API_TOKEN belum diisi di sana).',
+            });
+            return;
+          }
+          if (!response.ok) {
+            const upstreamErr = await extractUpstreamError(response);
+            console.warn('[import/preview] upstream non-ok:', response.status, upstreamErr || '(no body)');
+            res.status(502).json({
+              error: upstreamErr
+                ? `Sistem lama error HTTP ${response.status}: ${upstreamErr}`
+                : `Sistem lama mengembalikan status HTTP ${response.status}.`,
+            });
+            return;
+          }
+
+          const rawText = await response.text();
+          if (rawText.length > 5 * 1024 * 1024) {
+            res.status(502).json({ error: 'Respons manifest terlalu besar untuk diproses sekaligus.' });
+            return;
+          }
+
+          let parsedRaw: unknown;
+          try {
+            parsedRaw = JSON.parse(rawText);
+          } catch {
+            res.status(502).json({
+              error: 'Respons dari sistem lama bukan JSON manifest yang valid (kemungkinan HTML/halaman login).',
+            });
+            return;
+          }
+
+          if (!isPlainObject(parsedRaw)) {
+            res.status(502).json({ error: 'Struktur manifest sistem lama tidak valid.' });
+            return;
+          }
+
+          // Support both flat manifest { folders, files, tasks } and wrapped { success, data: { ... } }
+          const parsed = isPlainObject(parsedRaw.data) ? parsedRaw.data : parsedRaw;
+
+          if (!exportedAt && typeof parsed.exportedAt === 'string') {
+            exportedAt = sanitizeCleanText(parsed.exportedAt, 60);
+          }
+
+          if (Array.isArray(parsed.folders)) {
+            for (const f of parsed.folders) {
+              if (!isPlainObject(f) || foldersOut.length >= MAX_IMPORT_FOLDERS) continue;
+              const date = normalizeImportDate(f.date);
+              const cleanPath = normalizeImportSubfolder(f.path);
+              if (!cleanPath) continue;
+              const segments = cleanPath.split('/');
+              const name = sanitizeCleanText(f.name, 48).replace(/[\\/]/g, '') || segments[segments.length - 1];
+              const parentPath = segments.length > 1 ? segments.slice(0, -1).join('/') : '';
+              const key = `${date}|${cleanPath.toLowerCase()}`;
+              if (folderKeys.has(key)) continue;
+              folderKeys.add(key);
+              foldersOut.push({ date, name: name.slice(0, 48), path: cleanPath, parentPath });
+            }
+          }
+
+          if (Array.isArray(parsed.files)) {
+            for (const item of parsed.files) {
+              if (!isPlainObject(item) || filesOut.length >= MAX_IMPORT_FILES) continue;
+              const id = sanitizeCleanText(item.id, 128);
+              const rawName = typeof item.name === 'string' ? item.name : '';
+              const name = sanitizeDisplayName(rawName || `file-${filesOut.length + 1}`);
+              const extFromField = sanitizeCleanText(item.ext, 16).toLowerCase().replace(/[^a-z0-9]/g, '');
+              const ext = extFromField || getExt(name);
+              const date = normalizeImportDate(item.date);
+              const subfolder = normalizeImportSubfolder(item.subfolder);
+              const category = sanitizeCleanText(item.category, 40) || 'Umum';
+              const sizeBytes = Math.max(0, Math.round(Number(item.sizeBytes) || 0));
+              const rawDownload = typeof item.downloadUrl === 'string' ? item.downloadUrl.trim() : '';
+              if (!rawDownload) continue;
+
+              let resolvedDownload = '';
+              try {
+                const candidate = new URL(rawDownload, `${origin}/`);
+                if (candidate.protocol !== 'https:' || candidate.origin !== origin) continue;
+                resolvedDownload = candidate.pathname + candidate.search;
+              } catch {
+                continue;
+              }
+
+              const dedupKey = id || `${date}|${subfolder}|${name}|${sizeBytes}`;
+              if (fileKeys.has(dedupKey)) continue;
+              fileKeys.add(dedupKey);
+
+              filesOut.push({
+                id: id || crypto.randomBytes(6).toString('hex'),
+                name,
+                category,
+                date,
+                subfolder,
+                ext,
+                mimeType: EXT_MIME_MAP[ext] || 'application/octet-stream',
+                sizeBytes,
+                downloadUrl: resolvedDownload,
+                supported: Boolean(ext && ALLOWED_EXTS.has(ext)),
+                oversized: sizeBytes > MAX_FILE_BYTES,
+              });
+            }
+          }
+
+          if (Array.isArray(parsed.tasks)) {
+            for (const t of parsed.tasks) {
+              if (!isPlainObject(t) || tasksOut.length >= MAX_IMPORT_TASKS) continue;
+              const id = sanitizeCleanText(t.id, 128) || crypto.randomBytes(6).toString('hex');
+              if (taskKeys.has(id)) continue;
+              taskKeys.add(id);
+              const status =
+                t.status === 'done' || t.status === 'in_progress' || t.status === 'todo' ? t.status : 'todo';
+              tasksOut.push({
+                id,
+                title: sanitizeCleanText(t.title, 160) || 'Tugas Impor',
+                category: sanitizeCleanText(t.category, 40) || 'Umum',
+                status,
+                date: normalizeImportDate(t.date),
+              });
+            }
+          }
+
+          const next = typeof parsed.nextCursor === 'string' && parsed.nextCursor.trim()
+            ? parsed.nextCursor.trim().slice(0, 256)
+            : null;
+          if (!next || next === cursor) {
+            break;
+          }
+          if (page === MAX_IMPORT_PAGES - 1) {
+            truncated = true;
+          }
+          cursor = next;
+        }
+      } catch (err) {
+        const causeCode =
+          typeof (err as { cause?: { code?: unknown } })?.cause?.code === 'string'
+            ? (err as { cause: { code: string } }).cause.code
+            : '';
+        console.warn('[import/preview] fetch error:', err instanceof Error ? err.message : err, causeCode);
+        const msg =
+          err instanceof Error && err.name === 'AbortError'
+            ? 'Waktu koneksi ke sistem lama habis.'
+            : causeCode
+              ? `Koneksi ke sistem lama gagal (${causeCode}).`
+              : err instanceof Error
+                ? err.message
+                : 'Gagal membaca data dari sistem lama.';
+        res.status(502).json({ error: msg });
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        sourceOrigin: origin,
+        exportedAt,
+        folders: foldersOut,
+        files: filesOut,
+        tasks: tasksOut,
+        truncated,
+      });
+    }
+  );
+
+  // Owner: stream-copy one verified file from legacy export API straight into user's disk storage
+  app.post(
+    '/api/import/file',
+    rateLimitMiddleware('importFile', 180, 10 * 60 * 1000),
+    express.json({ limit: '50kb' }),
+    requireAuth,
+    async (req: AuthedRequest, res: Response) => {
+      const uid = req.uid!;
+      if (!isPlainObject(req.body)) {
+        res.status(400).json({ error: 'Format permintaan tidak valid.' });
+        return;
+      }
+      const rawBaseUrl = typeof req.body.baseUrl === 'string' ? req.body.baseUrl.trim() : '';
+      const rawDownloadUrl = typeof req.body.downloadUrl === 'string' ? req.body.downloadUrl.trim() : '';
+      const rawToken = typeof req.body.token === 'string' ? req.body.token.trim().slice(0, 512) : '';
+      const cleanName = sanitizeDisplayName(typeof req.body.name === 'string' ? req.body.name : 'design-file');
+      const rawExt = sanitizeCleanText(req.body.ext, 16).toLowerCase().replace(/[^a-z0-9]/g, '');
+      const fileExt = rawExt || getExt(cleanName);
+
+      if (!rawBaseUrl || !rawDownloadUrl) {
+        res.status(400).json({ error: 'Parameter URL berkas tidak lengkap.' });
+        return;
+      }
+      if (!fileExt || !ALLOWED_EXTS.has(fileExt)) {
+        res.status(400).json({ error: `Format file .${fileExt || 'unknown'} tidak didukung.` });
+        return;
+      }
+
+      const userDir = resolveUserDir(uid);
+      if (!userDir) {
+        res.status(400).json({ error: 'ID pengguna tidak valid.' });
+        return;
+      }
+      ensureDir(userDir);
+
+      let origin = '';
+      let targetUrl = '';
+      try {
+        const validatedBase = await validateExternalHttpsUrl(rawBaseUrl);
+        origin = validatedBase.origin;
+        const resolved = new URL(rawDownloadUrl, `${origin}/`);
+        if (resolved.protocol !== 'https:' || resolved.origin !== origin) {
+          throw new Error('Tautan berkas harus berada pada domain yang sama dengan sistem lama.');
+        }
+        targetUrl = resolved.toString();
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'URL berkas tidak valid.' });
+        return;
+      }
+
+      const startedAt = Date.now();
+      const fileId = crypto.randomBytes(12).toString('hex');
+      const storedName = `${fileId}.${fileExt}`;
+      const destPath = resolveUserFile(uid, storedName);
+      if (!destPath) {
+        res.status(400).json({ error: 'Tujuan penyimpanan tidak valid.' });
+        return;
+      }
+
+      const headers: Record<string, string> = {
+        'User-Agent': 'dhims-migrator/1.0',
+      };
+      if (rawToken) {
+        headers.Authorization = `Bearer ${rawToken}`;
+      }
+
+      let sizeBytes = 0;
+      const cleanup = () => {
+        fs.promises.unlink(destPath).catch(() => {});
+      };
+
+      try {
+        const { response } = await safeExternalFetch(targetUrl, headers, 120_000, origin);
+        if (!response.ok || !response.body) {
+          res.status(response.status === 404 ? 404 : 502).json({
+            error: response.status === 404 ? 'Berkas tidak ditemukan di sistem lama.' : `Gagal mengunduh berkas (HTTP ${response.status}).`,
+          });
+          return;
+        }
+
+        const contentLen = Number(response.headers.get('content-length') || 0);
+        if (contentLen > MAX_FILE_BYTES) {
+          res.status(413).json({ error: 'Ukuran berkas melebihi batas maksimal 250 MB.' });
+          return;
+        }
+
+        const outStream = fs.createWriteStream(destPath);
+        const nodeStream = Readable.fromWeb(response.body as unknown as import('stream/web').ReadableStream);
+        let overflowed = false;
+
+        await new Promise<void>((resolve, reject) => {
+          nodeStream.on('data', (chunk: Buffer) => {
+            sizeBytes += chunk.length;
+            if (sizeBytes > MAX_FILE_BYTES) {
+              overflowed = true;
+              nodeStream.destroy();
+              outStream.destroy();
+              reject(new Error('Ukuran berkas melebihi batas maksimal 250 MB.'));
+            }
+          });
+          nodeStream.on('error', (err) => {
+            outStream.destroy();
+            reject(err);
+          });
+          outStream.on('error', reject);
+          outStream.on('finish', resolve);
+          nodeStream.pipe(outStream);
+        });
+
+        if (overflowed) {
+          cleanup();
+          res.status(413).json({ error: 'Ukuran berkas melebihi batas maksimal 250 MB.' });
+          return;
+        }
+
+        const sigError = await verifyUploadedFileSignature(destPath, fileExt);
+        if (sigError) {
+          cleanup();
+          res.status(400).json({ error: sigError });
+          return;
+        }
+
+        const usage = await getUserStorageUsage(uid);
+        if (usage.usedBytes > MAX_USER_STORAGE_BYTES) {
+          cleanup();
+          res.status(413).json({
+            error: `Kuota penyimpanan akun (${USER_STORAGE_QUOTA_MB} MB) telah penuh.`,
+          });
+          return;
+        }
+
+        const uploadMs = Math.max(1, Math.min(600000, Date.now() - startedAt));
+        const exp = Date.now() + SIGN_TTL_MS;
+        const sig = signFileToken(uid, storedName, exp);
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(201).json({
+          fileId,
+          name: cleanName,
+          storedName,
+          thumbName: '',
+          mimeType: EXT_MIME_MAP[fileExt] || 'application/octet-stream',
+          ext: fileExt,
+          sizeBytes,
+          uploadMs,
+          url: `/api/files/${encodeURIComponent(uid)}/${encodeURIComponent(storedName)}?exp=${exp}&sig=${sig}`,
+          thumbUrl: '',
+        });
+      } catch (err) {
+        cleanup();
+        const msg =
+          err instanceof Error && err.name === 'AbortError'
+            ? 'Waktu unduhan berkas habis.'
+            : err instanceof Error
+              ? err.message
+              : 'Gagal menyalin berkas dari sistem lama.';
+        if (!res.headersSent) {
+          res.status(502).json({ error: msg });
+        }
+      }
+    }
+  );
 
   // Always return JSON 404 for unknown API paths
   app.all('/api/*', (_req: Request, res: Response) => {

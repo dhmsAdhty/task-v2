@@ -91,6 +91,7 @@ service cloud.firestore {
         && isValidTimeStr(data.dueTime)
         && data.notes is string
         && data.notes.size() <= 1000
+        && (!('deletedAt' in data) || data.deletedAt == null || data.deletedAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -141,6 +142,7 @@ service cloud.firestore {
           && !data.subfolder.matches('.*\\.\\..*')
           && !data.subfolder.matches('.*\\\\.*')
         ))
+        && (!('deletedAt' in data) || data.deletedAt == null || data.deletedAt is timestamp)
         && data.createdAt is timestamp;
     }
 
@@ -230,7 +232,7 @@ service cloud.firestore {
           ])
           && incoming().keys().hasOnly([
             'ownerId', 'title', 'category', 'status', 'priority',
-            'date', 'dueTime', 'notes', 'createdAt', 'updatedAt'
+            'date', 'dueTime', 'notes', 'deletedAt', 'createdAt', 'updatedAt'
           ])
           && isValidTaskItem(incoming(), userId)
           && incoming().createdAt == request.time
@@ -244,9 +246,10 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'category', 'status', 'priority',
-              'date', 'dueTime', 'notes', 'updatedAt'
+              'date', 'dueTime', 'notes', 'deletedAt', 'updatedAt'
             ])
           );
 
@@ -271,7 +274,7 @@ service cloud.firestore {
           && incoming().keys().hasOnly([
             'ownerId', 'fileId', 'name', 'storedName', 'thumbName',
             'category', 'mimeType', 'ext', 'sizeBytes', 'uploadMs',
-            'date', 'taskId', 'subfolder', 'createdAt'
+            'date', 'taskId', 'subfolder', 'deletedAt', 'createdAt'
           ])
           && incoming().fileId == fileId
           && isValidDesignFile(incoming(), userId)
@@ -290,8 +293,9 @@ service cloud.firestore {
           && incoming().ext == existing().ext
           && incoming().createdAt == existing().createdAt
           && (
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'category', 'date', 'taskId', 'subfolder'
+            incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'category', 'date', 'taskId', 'subfolder', 'deletedAt'
             ])
           );
 

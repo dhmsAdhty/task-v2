@@ -24,6 +24,7 @@ export interface TaskItem {
   date: string; // YYYY-MM-DD
   dueTime: string; // HH:mm or ''
   notes: string;
+  deletedAt?: Timestamp | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -43,6 +44,7 @@ export interface DesignFile {
   date: string; // YYYY-MM-DD
   taskId: string;
   subfolder?: string; // normalized slash-separated path inside date folder
+  deletedAt?: Timestamp | null;
   createdAt: Timestamp | null;
 }
 
@@ -105,6 +107,8 @@ export interface ShareFeedbackItem {
   author: string;
   status: ShareReviewStatus;
   comment: string;
+  fileId?: string;
+  fileName?: string;
   createdAt: string;
 }
 
@@ -141,6 +145,8 @@ export interface WeeklyShareRecord {
   tasks: ShareSnapshotTask[];
   status: ShareReviewStatus;
   feedback: ShareFeedbackItem[];
+  hasPin?: boolean;
+  expiresAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }

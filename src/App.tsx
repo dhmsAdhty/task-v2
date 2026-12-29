@@ -603,8 +603,36 @@ function WorkspaceApp() {
     if (!uid) return;
     const path = `users/${uid}/tasks/${taskId}`;
     try {
-      await deleteDoc(doc(db, 'users', uid, 'tasks', taskId));
-      showToast('Tugas dihapus.');
+      await updateDoc(doc(db, 'users', uid, 'tasks', taskId), {
+        deletedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      showToast('Tugas dipindahkan ke Tempat Sampah.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleRestoreTask = async (task: TaskItem) => {
+    if (!uid) return;
+    const path = `users/${uid}/tasks/${task.id}`;
+    try {
+      await updateDoc(doc(db, 'users', uid, 'tasks', task.id), {
+        deletedAt: null,
+        updatedAt: serverTimestamp(),
+      });
+      showToast('Tugas dipulihkan.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handlePermanentDeleteTask = async (task: TaskItem) => {
+    if (!uid) return;
+    const path = `users/${uid}/tasks/${task.id}`;
+    try {
+      await deleteDoc(doc(db, 'users', uid, 'tasks', task.id));
+      showToast('Tugas dihapus permanen.');
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, path);
     }
@@ -991,11 +1019,55 @@ function WorkspaceApp() {
     if (!uid) return;
     const path = `users/${uid}/files/${file.id}`;
     try {
+      await updateDoc(doc(db, 'users', uid, 'files', file.id), {
+        deletedAt: serverTimestamp(),
+      });
+      showToast('Berkas dipindahkan ke Tempat Sampah.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleRestoreFile = async (file: DesignFile) => {
+    if (!uid) return;
+    const path = `users/${uid}/files/${file.id}`;
+    try {
+      await updateDoc(doc(db, 'users', uid, 'files', file.id), {
+        deletedAt: null,
+      });
+      showToast('Berkas dipulihkan.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handlePermanentDeleteFile = async (file: DesignFile) => {
+    if (!uid) return;
+    const path = `users/${uid}/files/${file.id}`;
+    try {
       await deleteServerFile(file.storedName, file.thumbName).catch(() => {});
       await deleteDoc(doc(db, 'users', uid, 'files', file.id));
-      showToast('Berkas dihapus.');
+      showToast('Berkas dihapus permanen.');
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleEmptyTrash = async () => {
+    if (!uid) return;
+    const trashedF = files.filter((f) => Boolean(f.deletedAt));
+    const trashedT = tasks.filter((t) => Boolean(t.deletedAt));
+    try {
+      for (const f of trashedF) {
+        await deleteServerFile(f.storedName, f.thumbName).catch(() => {});
+        await deleteDoc(doc(db, 'users', uid, 'files', f.id));
+      }
+      for (const t of trashedT) {
+        await deleteDoc(doc(db, 'users', uid, 'tasks', t.id));
+      }
+      showToast('Tempat sampah berhasil dikosongkan.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `users/${uid}`);
     }
   };
 
@@ -1072,17 +1144,22 @@ function WorkspaceApp() {
     []
   );
 
+  const activeTasks = useMemo(() => tasks.filter((t) => !t.deletedAt), [tasks]);
+  const trashedTasks = useMemo(() => tasks.filter((t) => Boolean(t.deletedAt)), [tasks]);
+  const activeFiles = useMemo(() => files.filter((f) => !f.deletedAt), [files]);
+  const trashedFiles = useMemo(() => files.filter((f) => Boolean(f.deletedAt)), [files]);
+
   const quickResults = useMemo(() => {
     const q = quickQuery.trim().toLowerCase();
     const pages = allNav.filter((n) => !q || n.label.toLowerCase().includes(q));
     const matchedTasks = q
-      ? tasks.filter((t) => t.title.toLowerCase().includes(q)).slice(0, 5)
+      ? activeTasks.filter((t) => t.title.toLowerCase().includes(q)).slice(0, 5)
       : [];
     const matchedFiles = q
-      ? files.filter((f) => f.name.toLowerCase().includes(q)).slice(0, 5)
+      ? activeFiles.filter((f) => f.name.toLowerCase().includes(q)).slice(0, 5)
       : [];
     return { pages, matchedTasks, matchedFiles };
-  }, [quickQuery, tasks, files, allNav]);
+  }, [quickQuery, activeTasks, activeFiles, allNav]);
 
   if (!authReady) {
     return <WorkspaceBootSkeleton />;
@@ -1495,8 +1572,8 @@ function WorkspaceApp() {
               onShiftCycle={handleShiftCycle}
               monthlyTarget={effectiveProfile.monthlyTarget}
               categories={effectiveProfile.categories}
-              tasks={tasks}
-              files={files}
+              tasks={activeTasks}
+              files={activeFiles}
               darkMode={darkMode}
               accent={appearance.accent}
               density={appearance.density}
@@ -1509,8 +1586,8 @@ function WorkspaceApp() {
               loading={profileLoading || tasksLoading}
               selectedDate={selectedDate}
               onChangeDate={setSelectedDate}
-              tasks={tasks}
-              files={files}
+              tasks={activeTasks}
+              files={activeFiles}
               categories={effectiveProfile.categories}
               density={appearance.density}
               onCreateTask={handleCreateTask}
@@ -1529,9 +1606,9 @@ function WorkspaceApp() {
               onConsumeCategoryFilter={() => setPendingFileCategory(undefined)}
               initialOpenDate={pendingFileDate}
               onConsumeInitialOpenDate={() => setPendingFileDate(null)}
-              files={files}
+              files={activeFiles}
               folders={folders}
-              tasks={tasks}
+              tasks={activeTasks}
               categories={effectiveProfile.categories}
               signedUrls={signedUrls}
               uploadQueue={uploadQueue}
@@ -1565,8 +1642,8 @@ function WorkspaceApp() {
               onShiftCycle={handleShiftCycle}
               initialWeekKey={pendingWeekKey}
               onConsumeInitialWeek={() => setPendingWeekKey(null)}
-              tasks={tasks}
-              files={files}
+              tasks={activeTasks}
+              files={activeFiles}
               weeklyNotes={weeklyNotes}
               signedUrls={signedUrls}
               accent={appearance.accent}
@@ -1587,6 +1664,25 @@ function WorkspaceApp() {
               onSaveProfile={handleSaveProfile}
               onSignOut={handleSignOut}
               onToast={showToast}
+              files={activeFiles}
+              allFiles={files}
+              trashedFiles={trashedFiles}
+              folders={folders}
+              tasks={activeTasks}
+              allTasks={tasks}
+              trashedTasks={trashedTasks}
+              weeklyNotes={Object.values(weeklyNotes)}
+              onRestoreFile={handleRestoreFile}
+              onRestoreTask={handleRestoreTask}
+              onPermanentDeleteFile={handlePermanentDeleteFile}
+              onPermanentDeleteTask={handlePermanentDeleteTask}
+              onEmptyTrash={handleEmptyTrash}
+              onSeedSignedUrl={(storedName, url) =>
+                setSignedUrls((prev) => ({ ...prev, [storedName]: url }))
+              }
+              onProfileCategoriesMerged={(categories) =>
+                setProfile((prev) => (prev ? { ...prev, categories } : prev))
+              }
             />
           )}
           </div>
