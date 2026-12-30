@@ -1692,7 +1692,7 @@ export function FilesTab({
                         setOpenDate(card.dateKey);
                         setOpenSubfolder('');
                       }}
-                      className="block w-full h-36 p-2.5 text-left cursor-pointer"
+                      className="block w-full h-36 p-2.5 text-left cursor-pointer overflow-hidden shrink-0"
                     >
                       {card.previews.length === 0 ? (
                         <div className="w-full h-full rounded-xl border border-dashed border-[#D3D9E2] dark:border-[#2A3240] bg-white/70 dark:bg-[#14181E] flex flex-col items-center justify-center text-[#8892A0]">
@@ -1711,8 +1711,8 @@ export function FilesTab({
                           />
                         </div>
                       ) : (
-                        <div className="w-full h-full grid grid-cols-3 gap-1.5">
-                          <div className="col-span-2 h-full rounded-xl overflow-hidden border border-[#E5E8EE] dark:border-[#232A34] bg-white dark:bg-[#14181E]">
+                        <div className="w-full h-full min-h-0 min-w-0 grid grid-cols-3 grid-rows-1 gap-1.5 overflow-hidden">
+                          <div className="col-span-2 h-full min-h-0 min-w-0 rounded-xl overflow-hidden border border-[#E5E8EE] dark:border-[#232A34] bg-white dark:bg-[#14181E]">
                             <FileThumb
                               file={card.previews[0]}
                               signedUrl={
@@ -1722,11 +1722,11 @@ export function FilesTab({
                               className="w-full h-full"
                             />
                           </div>
-                          <div className="col-span-1 flex flex-col gap-1.5 h-full">
+                          <div className="col-span-1 flex flex-col gap-1.5 h-full min-h-0 min-w-0 overflow-hidden">
                             {[card.previews[1], card.previews[2]].map((p, i) => (
                               <div
                                 key={p ? p.id : `empty-${i}`}
-                                className="flex-1 rounded-xl overflow-hidden border border-[#E5E8EE] dark:border-[#232A34] bg-white dark:bg-[#14181E]"
+                                className="flex-1 min-h-0 min-w-0 rounded-xl overflow-hidden border border-[#E5E8EE] dark:border-[#232A34] bg-white dark:bg-[#14181E]"
                               >
                                 {p ? (
                                   <FileThumb
@@ -1750,7 +1750,7 @@ export function FilesTab({
                     </button>
 
                     {/* Folder info footer */}
-                    <div className="px-4 pb-4 pt-1 flex flex-col gap-2.5 flex-1">
+                    <div className="relative z-10 px-4 pb-4 pt-1 flex flex-col gap-2.5 flex-1">
                       <button
                         type="button"
                         onClick={() => {

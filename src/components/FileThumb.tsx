@@ -73,7 +73,7 @@ export function FileThumb({
 
   if (isRaster && signedUrl && !imgError) {
     return (
-      <div className={`relative overflow-hidden bg-[#ECEFF3] dark:bg-[#1C212A] ${className}`}>
+      <div className={`relative min-w-0 min-h-0 overflow-hidden bg-[#ECEFF3] dark:bg-[#1C212A] ${className}`}>
         {!imgLoaded && <div aria-hidden="true" className="skeleton absolute inset-0" />}
         <img
           src={signedUrl}
@@ -82,7 +82,7 @@ export function FileThumb({
           loading="lazy"
           onLoad={() => setImgLoaded(true)}
           onError={() => setImgError(true)}
-          className={`w-full h-full object-cover object-center transition-opacity duration-200 ${
+          className={`absolute inset-0 w-full h-full object-cover object-center transition-opacity duration-200 ${
             imgLoaded ? 'opacity-100' : 'opacity-0'
           }`}
         />
